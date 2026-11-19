@@ -1,3 +1,19 @@
 build/
 install/
 log/
+
+# ROS 2
+/build/
+/install/
+/log/
+
+# PlatformIO
+.pio/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local environment
+.env
+.env.*

@@ -86,8 +86,8 @@ ROBOT ORIENTATION
 #define MOTOR_MAX_RPM 150                   // motor's max RPM
 #define MAX_RPM_RATIO 0.85                  // max RPM allowed for each MAX_RPM_ALLOWED = MOTOR_MAX_RPM * MAX_RPM_RATIO
 #define MOTOR_OPERATING_VOLTAGE 12          // motor's operating voltage (used to calculate max RPM)
-#define MOTOR_POWER_MAX_VOLTAGE 12          // max voltage of the motor's power source (used to calculate max RPM)
-#define MOTOR_POWER_MEASURED_VOLTAGE 12     // current voltage reading of the power connected to the motor (used for calibration)
+#define MOTOR_POWER_MAX_VOLTAGE 12.6          // max voltage of the motor's power source (used to calculate max RPM)
+#define MOTOR_POWER_MEASURED_VOLTAGE 12.6     // current voltage reading of the power connected to the motor (used for calibration)
 #define COUNTS_PER_REV1 1240                // wheel1 encoder's no of ticks per rev
 #define COUNTS_PER_REV2 1240                // wheel2 encoder's no of ticks per rev
 #define COUNTS_PER_REV3 1442                // wheel3 encoder's no of ticks per rev
@@ -101,47 +101,46 @@ ROBOT ORIENTATION
 // INVERT ENCODER COUNTS
 #define MOTOR1_ENCODER_INV false
 #define MOTOR2_ENCODER_INV true
-#define MOTOR3_ENCODER_INV true
+#define MOTOR3_ENCODER_INV false
 #define MOTOR4_ENCODER_INV false
 
 // INVERT MOTOR DIRECTIONS
 #define MOTOR1_INV false
 #define MOTOR2_INV true
-#define MOTOR3_INV false
-#define MOTOR4_INV true
+#define MOTOR3_INV true
+#define MOTOR4_INV false
 
 // ENCODER PINS
-#define MOTOR1_ENCODER_A 4
-#define MOTOR1_ENCODER_B 5
+#define MOTOR1_ENCODER_A 5
+#define MOTOR1_ENCODER_B 4
 
-#define MOTOR2_ENCODER_A 6
-#define MOTOR2_ENCODER_B 7
+#define MOTOR2_ENCODER_A 7
+#define MOTOR2_ENCODER_B 6
 
-#define MOTOR3_ENCODER_A 39  // Đổi từ 37
-#define MOTOR3_ENCODER_B 40  // Đổi từ 38
+#define MOTOR3_ENCODER_A 40  // Đổi từ 37
+#define MOTOR3_ENCODER_B 1  // Đổi từ 38
 
-#define MOTOR4_ENCODER_A 47
-#define MOTOR4_ENCODER_B 1   // Đổi từ 48
+#define MOTOR4_ENCODER_A 39
+#define MOTOR4_ENCODER_B 47   // Đổi từ 48
 
 #ifdef USE_GENERIC_2_IN_MOTOR_DRIVER
 
 // L298N #1 - Front
 #define MOTOR1_PWM 10
-#define MOTOR1_IN_A 11
-#define MOTOR1_IN_B 12
+#define MOTOR1_IN_A 12
+#define MOTOR1_IN_B 11
 
 #define MOTOR2_PWM 13
 #define MOTOR2_IN_A 14
 #define MOTOR2_IN_B 15
 
-// L298N #2 - Rear
 #define MOTOR3_PWM 21
-#define MOTOR3_IN_A 41  // Đổi từ 35
-#define MOTOR3_IN_B 42  // Đổi từ 36
+#define MOTOR3_IN_A 42
+#define MOTOR3_IN_B 41
 
-#define MOTOR4_PWM 16
-#define MOTOR4_IN_A 17
-#define MOTOR4_IN_B 18
+#define MOTOR4_PWM 18
+#define MOTOR4_IN_A 16
+#define MOTOR4_IN_B 17
 
 #define PWM_MAX (pow(2, PWM_BITS) - 1)
 #define PWM_MIN (-PWM_MAX)
@@ -260,18 +259,18 @@ ROBOT ORIENTATION
 // #define TOPIC_PREFIX "esp32s3/"
 
 // battery voltage ADC pin
-#define BATTERY_PIN -1
+#define BATTERY_PIN 2
 // 3.3V ref, 12 bits ADC, 33k + 10k voltage divider
 // #define USE_ADC_LUT
 #ifdef USE_ADC_LUT
 const int16_t ADC_LUT[4096] = { /* insert adc_calibrate data here */ };
-#define BATTERY_ADJUST(v) (ADC_LUT[v] * (3.3 / 4096 * (33 + 10) / 10 * 1.0))
+#define BATTERY_ADJUST(v) (ADC_LUT[v] * (3.3 / 4096 * (68 + 20) / 20 * 1.0))
 #else
 // Change the following to suit your battery voltage divider and ADC reference voltage.
 // Pico uses analogRead(): 3.3V ref, 12 bits ADC, 10k + 1k voltage divider
 // #define BATTERY_ADJUST(v) ((v) * (3.3 / 4096 * (10 + 1) / 1))
 // ESP32 uses analogReadMilliVolts() which returns voltage in mV
-#define BATTERY_ADJUST(v) ((v) * ((10 + 1) / 1) / 1000.0)
+#define BATTERY_ADJUST(v) ((v) * ((68 + 20) / 20) / 1000.0)
 #endif
 // #define USE_INA219
 // #define TRIG_PIN 31 // ultrasonic sensor HC-SR04
