@@ -173,8 +173,36 @@ uint32_t create_fail_count = 0;
 uint32_t reconnect_count = 0;
 uint8_t consecutive_pub_errors = 0;
 uint8_t consecutive_ping_errors = 0;
+uint8_t consecutive_spin_errors = 0;
+uint8_t consecutive_connect_fails = 0;
+bool motion_enabled = false;
 unsigned long last_sensor_retry_ms = 0;
 unsigned long last_ping_ms = 0;
+unsigned long last_pub_ok_ms = 0;
+unsigned long last_control_cb_ms = 0;
+
+static const unsigned long CMD_WATCHDOG_MS = 200;
+static const unsigned long PING_INTERVAL_OK_MS = 1000;
+static const unsigned long PING_INTERVAL_ERR_MS = 250;
+static const unsigned long PUB_STALE_RECOVERY_MS = 1000;
+static const unsigned long CONTROL_CB_STALE_MS = 1000;
+static const uint8_t MAX_CONSECUTIVE_PUB_ERRORS = 5;
+static const uint8_t MAX_CONSECUTIVE_SPIN_ERRORS = 5;
+
+static inline bool hasNonZeroTwist()
+{
+    return (twist_msg.linear.x != 0.0 || twist_msg.linear.y != 0.0 || twist_msg.angular.z != 0.0);
+}
+
+void fullStop();
+
+static inline void enforceCommandWatchdog(unsigned long now)
+{
+    if ((motion_enabled || hasNonZeroTwist()) && (now - prev_cmd_time >= CMD_WATCHDOG_MS))
+    {
+        fullStop();
+    }
+}
 
 enum states 
 {
@@ -262,6 +290,7 @@ bool initSensorsWithRetry(int max_attempts, unsigned long retry_delay_ms)
 void setup() 
 {
     pinMode(LED_PIN, OUTPUT);
+    fullStop(); // ensure motors are braked immediately on boot before sensor init/calibration
     Serial.begin(BAUDRATE);
 #ifdef ESP32
     Serial.setRxBufferSize(1024);
@@ -351,24 +380,31 @@ void loop() {
     switch (state) 
     {
         case WAITING_AGENT:
-            if (millis() - last_ping_ms >= 250)
+        {
+            unsigned long wait_interval = 250UL << (consecutive_connect_fails > 3 ? 3 : consecutive_connect_fails);
+            if (millis() - last_ping_ms >= wait_interval)
             {
                 last_ping_ms = millis();
                 state = (RMW_RET_OK == rmw_uros_ping_agent(100, 1)) ? AGENT_AVAILABLE : WAITING_AGENT;
             }
             delay(5);
             break;
+        }
         case AGENT_AVAILABLE:
             syslog(LOG_INFO, "%s agent available %lu", __FUNCTION__, millis());
             if (createEntities())
             {
                 state = AGENT_CONNECTED;
-                last_ping_ms = millis();
+                unsigned long now_conn = millis();
+                last_ping_ms = now_conn;
+                last_pub_ok_ms = now_conn;
+                last_control_cb_ms = now_conn;
                 reconnect_count++;
             }
             else
             {
                 create_fail_count++;
+                if (consecutive_connect_fails < 3) consecutive_connect_fails++;
                 fullStop();
                 destroyEntities();
                 state = WAITING_AGENT;
@@ -376,29 +412,76 @@ void loop() {
             }
             break;
         case AGENT_CONNECTED:
-#ifndef USE_STAY_CONNECTED // Stay connected. Do not ping.
-            if (consecutive_pub_errors >= 5 || (millis() - last_ping_ms >= 1000))
+        {
+            unsigned long now = millis();
+            // Check command watchdog BEFORE potentially blocking transport/executor calls
+            enforceCommandWatchdog(now);
+
+            // Control-callback liveness watchdog: detect stalled timer/executor even if ping succeeds
+            if (now - last_control_cb_ms >= CONTROL_CB_STALE_MS)
             {
-                last_ping_ms = millis();
-                if (RMW_RET_OK == rmw_uros_ping_agent(50, 2))
+                if (consecutive_connect_fails < 3) consecutive_connect_fails++;
+                fullStop();
+                state = AGENT_DISCONNECTED;
+            }
+
+            // Data-path health recovery even when transport ping still succeeds
+            if (state == AGENT_CONNECTED &&
+                consecutive_pub_errors >= MAX_CONSECUTIVE_PUB_ERRORS &&
+                (now - last_pub_ok_ms >= PUB_STALE_RECOVERY_MS))
+            {
+                if (consecutive_connect_fails < 3) consecutive_connect_fails++;
+                fullStop();
+                state = AGENT_DISCONNECTED;
+            }
+
+#ifndef USE_STAY_CONNECTED // Stay connected. Do not ping.
+            if (state == AGENT_CONNECTED)
+            {
+                unsigned long ping_interval = (consecutive_pub_errors > 0) ? PING_INTERVAL_ERR_MS : PING_INTERVAL_OK_MS;
+                if (now - last_ping_ms >= ping_interval)
                 {
-                    consecutive_ping_errors = 0;
-                }
-                else
-                {
-                    consecutive_ping_errors++;
-                    if (consecutive_ping_errors >= 2 || consecutive_pub_errors >= 5)
+                    last_ping_ms = now;
+                    if (RMW_RET_OK == rmw_uros_ping_agent(50, 2))
                     {
-                        state = AGENT_DISCONNECTED;
+                        consecutive_ping_errors = 0;
                     }
+                    else
+                    {
+                        consecutive_ping_errors++;
+                        if (consecutive_ping_errors >= 2 || consecutive_pub_errors >= MAX_CONSECUTIVE_PUB_ERRORS)
+                        {
+                            fullStop();
+                            state = AGENT_DISCONNECTED;
+                        }
+                    }
+                    // Re-check command watchdog immediately after ping returns
+                    enforceCommandWatchdog(millis());
                 }
             }
 #endif
             if (state == AGENT_CONNECTED) 
             {
-                rclc_executor_spin_some(&executor, RCL_MS_TO_NS(5));
+                rcl_ret_t spin_rc = rclc_executor_spin_some(&executor, RCL_MS_TO_NS(5));
+                if (spin_rc == RCL_RET_OK)
+                {
+                    consecutive_spin_errors = 0;
+                }
+                else if (spin_rc != RCL_RET_TIMEOUT)
+                {
+                    if (consecutive_spin_errors < 255) consecutive_spin_errors++;
+                    if (consecutive_spin_errors >= MAX_CONSECUTIVE_SPIN_ERRORS)
+                    {
+                        if (consecutive_connect_fails < 3) consecutive_connect_fails++;
+                        fullStop();
+                        state = AGENT_DISCONNECTED;
+                    }
+                }
+                // Re-check command watchdog immediately after spin_some returns
+                enforceCommandWatchdog(millis());
             }
             break;
+        }
         case AGENT_DISCONNECTED:
             syslog(LOG_INFO, "%s agent disconnected %lu", __FUNCTION__, millis());
             fullStop();
@@ -425,6 +508,7 @@ void controlCallback(rcl_timer_t * timer, int64_t last_call_time)
     RCLC_UNUSED(last_call_time);
     if (timer != NULL) 
     {
+       last_control_cb_ms = millis();
        moveBase();
        publishData();
     }
@@ -432,9 +516,14 @@ void controlCallback(rcl_timer_t * timer, int64_t last_call_time)
 
 void twistCallback(const void * msgin) 
 {
+    RCLC_UNUSED(msgin);
     digitalWrite(LED_PIN, !digitalRead(LED_PIN));
 
     prev_cmd_time = millis();
+    if (state == AGENT_CONNECTED && imu_ready && mag_ready)
+    {
+        motion_enabled = true;
+    }
 }
 
 bool createEntities()
@@ -445,12 +534,13 @@ bool createEntities()
     time_synced = false;
     consecutive_pub_errors = 0;
     consecutive_ping_errors = 0;
+    consecutive_spin_errors = 0;
+    last_pub_ok_ms = millis();
 
-    // Ensure no stale velocity command can execute on reconnect
-    twist_msg.linear.x = 0.0;
-    twist_msg.linear.y = 0.0;
-    twist_msg.angular.z = 0.0;
+    // Ensure no stale velocity command or accumulated PID integral can execute on reconnect
+    fullStop();
     prev_cmd_time = 0;
+    last_control_cb_ms = millis();
 
     // Zero-initialize all RCL structures before (re)initialization
     support = {};
@@ -714,9 +804,15 @@ bool destroyEntities()
 
 void fullStop()
 {
+    motion_enabled = false;
     twist_msg.linear.x = 0.0;
     twist_msg.linear.y = 0.0;
     twist_msg.angular.z = 0.0;
+
+    motor1_pid.reset();
+    motor2_pid.reset();
+    motor3_pid.reset();
+    motor4_pid.reset();
 
     motor1_controller.brake();
     motor2_controller.brake();
@@ -726,36 +822,35 @@ void fullStop()
 
 void moveBase()
 {
-    // brake if there's no command received, or when it's only the first command sent
-    if(((millis() - prev_cmd_time) >= 200)) 
-    {
-        twist_msg.linear.x = 0.0;
-        twist_msg.linear.y = 0.0;
-        twist_msg.angular.z = 0.0;
-
-        digitalWrite(LED_PIN, HIGH);
-    }
-    // get the required rpm for each motor based on required velocities, and base used
-    Kinematics::rpm req_rpm = kinematics.getRPM(
-        twist_msg.linear.x, 
-        twist_msg.linear.y, 
-        twist_msg.angular.z
-    );
-
-    // get the current speed of each motor
+    // Always read current encoder speeds so odometry stays continuous even while braked
     float current_rpm1 = motor1_encoder.getRPM();
     float current_rpm2 = motor2_encoder.getRPM();
     float current_rpm3 = motor3_encoder.getRPM();
     float current_rpm4 = motor4_encoder.getRPM();
 
-    // the required rpm is capped at -/+ MAX_RPM to prevent the PID from having too much error
-    // the PWM value sent to the motor driver is the calculated PID based on required RPM vs measured RPM
-    //motor1_controller.spin(1000);
-    //motor2_controller.spin(1000);
-    motor1_controller.spin(motor1_pid.compute(req_rpm.motor1, current_rpm1));
-    motor2_controller.spin(motor2_pid.compute(req_rpm.motor2, current_rpm2));
-    motor3_controller.spin(motor3_pid.compute(req_rpm.motor3, current_rpm3));
-    motor4_controller.spin(motor4_pid.compute(req_rpm.motor4, current_rpm4));
+    // Hold safe braked state (without PID override) if no valid command, command timed out,
+    // or an explicit zero-velocity stop command (0, 0, 0) was received
+    if (!motion_enabled || ((millis() - prev_cmd_time) >= CMD_WATCHDOG_MS) || !hasNonZeroTwist())
+    {
+        fullStop();
+        digitalWrite(LED_PIN, HIGH);
+    }
+    else
+    {
+        // get the required rpm for each motor based on required velocities, and base used
+        Kinematics::rpm req_rpm = kinematics.getRPM(
+            twist_msg.linear.x, 
+            twist_msg.linear.y, 
+            twist_msg.angular.z
+        );
+
+        // the required rpm is capped at -/+ MAX_RPM to prevent the PID from having too much error
+        // the PWM value sent to the motor driver is the calculated PID based on required RPM vs measured RPM
+        motor1_controller.spin(motor1_pid.compute(req_rpm.motor1, current_rpm1));
+        motor2_controller.spin(motor2_pid.compute(req_rpm.motor2, current_rpm2));
+        motor3_controller.spin(motor3_pid.compute(req_rpm.motor3, current_rpm3));
+        motor4_controller.spin(motor4_pid.compute(req_rpm.motor4, current_rpm4));
+    }
 
     Kinematics::velocities current_vel = kinematics.getVelocities(
         current_rpm1, 
@@ -791,7 +886,12 @@ void publishData()
     mag_msg.magnetic_field.z -= mag_bias[2];
 #endif
 
-    struct timespec time_stamp = getTime();
+    struct timespec time_stamp = {0, 0};
+    if (!getTimeChecked(&time_stamp))
+    {
+        if (consecutive_pub_errors < 255) consecutive_pub_errors++;
+        return;
+    }
 
     odom_msg.header.stamp.sec = time_stamp.tv_sec;
     odom_msg.header.stamp.nanosec = time_stamp.tv_nsec;
@@ -812,6 +912,8 @@ void publishData()
     if (rc_imu == RCL_RET_OK && rc_odom == RCL_RET_OK)
     {
         consecutive_pub_errors = 0;
+        consecutive_connect_fails = 0;
+        last_pub_ok_ms = millis();
     }
     else if (consecutive_pub_errors < 255)
     {
@@ -884,9 +986,11 @@ bool syncTime()
                 timespec tp;
                 tp.tv_sec = time_ns / 1000000000;
                 tp.tv_nsec = time_ns % 1000000000;
-                clock_settime(CLOCK_REALTIME, &tp);
-                time_synced = true;
-                return true;
+                if (clock_settime(CLOCK_REALTIME, &tp) == 0)
+                {
+                    time_synced = true;
+                    return true;
+                }
             }
 #else
             unsigned long long ros_time_ms = rmw_uros_epoch_millis();
@@ -903,18 +1007,32 @@ bool syncTime()
     return false;
 }
 
+bool getTimeChecked(struct timespec *tp)
+{
+    if (tp == NULL || !time_synced)
+    {
+        return false;
+    }
+    tp->tv_sec = 0;
+    tp->tv_nsec = 0;
+#if (_POSIX_TIMERS > 0)
+    if (clock_gettime(CLOCK_REALTIME, tp) != 0)
+    {
+        return false;
+    }
+    return (tp->tv_sec > 0 && tp->tv_nsec >= 0 && tp->tv_nsec < 1000000000L);
+#else
+    unsigned long long now = millis() + time_offset;
+    tp->tv_sec = now / 1000;
+    tp->tv_nsec = (now % 1000) * 1000000;
+    return (tp->tv_sec > 0);
+#endif
+}
+
 struct timespec getTime()
 {
-    struct timespec tp = {0};
-#if (_POSIX_TIMERS > 0)
-    clock_gettime(CLOCK_REALTIME, &tp);
-#else
-    // add time difference between uC time and ROS time to
-    // synchronize time with ROS
-    unsigned long long now = millis() + time_offset;
-    tp.tv_sec = now / 1000;
-    tp.tv_nsec = (now % 1000) * 1000000;
-#endif
+    struct timespec tp = {0, 0};
+    (void)getTimeChecked(&tp);
     return tp;
 }
 

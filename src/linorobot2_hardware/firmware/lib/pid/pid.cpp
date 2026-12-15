@@ -55,3 +55,10 @@ void PID::updateConstants(float kp, float ki, float kd)
     ki_ = ki;
     kd_ = kd;
 }
+
+void PID::reset()
+{
+    integral_ = 0.0;
+    derivative_ = 0.0;
+    prev_error_ = 0.0;
+}
