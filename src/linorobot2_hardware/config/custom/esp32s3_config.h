@@ -285,13 +285,14 @@ const int16_t ADC_LUT[4096] = { /* insert adc_calibrate data here */ };
 // #define BOARD_LOOP {}
 
 #ifdef USE_SYSLOG
-#define RCCHECK(fn) { rcl_ret_t temp_rc = fn; if((temp_rc != RCL_RET_OK)){ \
+#define RCCHECK(fn) do { rcl_ret_t temp_rc = (fn); if((temp_rc != RCL_RET_OK)){ \
     syslog(LOG_ERR, "%s RCCHECK failed %d", __FUNCTION__, temp_rc); \
-    }}
+    return false; \
+    }} while (0)
 #else
-#define RCCHECK(fn) { rcl_ret_t temp_rc = fn; if((temp_rc != RCL_RET_OK)){ \
-    flashLED(3); \
-    }} // do not block
+#define RCCHECK(fn) do { rcl_ret_t temp_rc = (fn); if((temp_rc != RCL_RET_OK)){ \
+    return false; \
+    }} while (0)
 #endif
 
 #endif

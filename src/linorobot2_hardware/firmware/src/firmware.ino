@@ -147,6 +147,35 @@ unsigned long prev_cmd_time = 0;
 unsigned long prev_odom_update = 0;
 float prev_voltage;
 
+struct EntityInitFlags
+{
+    bool support = false;
+    bool node = false;
+    bool odom_pub = false;
+    bool imu_pub = false;
+    bool mag_pub = false;
+    bool battery_pub = false;
+    bool range_pub = false;
+    bool pressure_pub = false;
+    bool temperature_pub = false;
+    bool humidity_pub = false;
+    bool twist_sub = false;
+    bool control_timer = false;
+    bool executor = false;
+};
+
+EntityInitFlags entities;
+bool imu_ready = false;
+bool mag_ready = false;
+bool time_synced = false;
+uint8_t last_failed_step = 0;
+uint32_t create_fail_count = 0;
+uint32_t reconnect_count = 0;
+uint8_t consecutive_pub_errors = 0;
+uint8_t consecutive_ping_errors = 0;
+unsigned long last_sensor_retry_ms = 0;
+unsigned long last_ping_ms = 0;
+
 enum states 
 {
   WAITING_AGENT,
@@ -191,6 +220,41 @@ Odometry odometry;
 IMU imu;
 MAG mag;
 
+bool initSensorsWithRetry(int max_attempts, unsigned long retry_delay_ms)
+{
+    if (!imu_ready)
+    {
+        for (int attempt = 0; attempt < max_attempts; attempt++)
+        {
+            if (imu.init())
+            {
+                imu_ready = true;
+                break;
+            }
+            if (attempt + 1 < max_attempts)
+            {
+                delay(retry_delay_ms);
+            }
+        }
+    }
+    if (!mag_ready)
+    {
+        for (int attempt = 0; attempt < max_attempts; attempt++)
+        {
+            if (mag.init())
+            {
+                mag_ready = true;
+                break;
+            }
+            if (attempt + 1 < max_attempts)
+            {
+                delay(retry_delay_ms);
+            }
+        }
+    }
+    return imu_ready && mag_ready;
+}
+
 #ifndef BAUDRATE
 #define BAUDRATE 921600
 #endif
@@ -211,29 +275,12 @@ void setup()
 
     initWifis();
     initOta();
-    bool imu_ok = imu.init();
-    if (!imu_ok) // take IMU failure as fatal
+    delay(100); // allow I2C sensors (GY-85) to stabilize after power-up
+    if (!initSensorsWithRetry(5, 100))
     {
-        Serial.println("IMU init failed");
-        syslog(LOG_INFO, "%s IMU init failed %lu", __FUNCTION__, millis());
-        while (1)
-        {
-            flashLED(3); // flash 3 times
-            runWifis();
-            runOta();
-        }
-    }
-    bool mag_ok = mag.init();
-    if (!mag_ok) // take mag failure as fatal
-    {
-        Serial.println("MAG init failed");
-        syslog(LOG_INFO, "%s MAG init failed %lu", __FUNCTION__, millis());
-        while (1)
-        {
-            flashLED(4); // flash 4 times
-            runWifis();
-            runOta();
-        }
+        fullStop();
+        syslog(LOG_ERR, "%s sensor init failed imu=%d mag=%d %lu", __FUNCTION__, imu_ready, mag_ready, millis());
+        last_sensor_retry_ms = millis();
     }
     initBattery();
     initRange();
@@ -274,27 +321,82 @@ void setup()
 }
 
 void loop() {
+    if (!imu_ready || !mag_ready)
+    {
+        fullStop();
+        if (state == AGENT_CONNECTED || state == AGENT_DISCONNECTED)
+        {
+            destroyEntities();
+            state = WAITING_AGENT;
+        }
+        unsigned long now = millis();
+        if (now - last_sensor_retry_ms >= 1000)
+        {
+            last_sensor_retry_ms = now;
+            digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+            if (initSensorsWithRetry(1, 0))
+            {
+                syslog(LOG_INFO, "%s sensors recovered %lu", __FUNCTION__, millis());
+                digitalWrite(LED_PIN, LOW);
+            }
+        }
+        runWifis();
+        runOta();
+#ifdef WDT_TIMEOUT
+        esp_task_wdt_reset();
+#endif
+        return;
+    }
+
     switch (state) 
     {
         case WAITING_AGENT:
-            EXECUTE_EVERY_N_MS(500, state = (RMW_RET_OK == rmw_uros_ping_agent(150, 2)) ? AGENT_AVAILABLE : WAITING_AGENT;);
-            delay(10);
+            if (millis() - last_ping_ms >= 250)
+            {
+                last_ping_ms = millis();
+                state = (RMW_RET_OK == rmw_uros_ping_agent(100, 1)) ? AGENT_AVAILABLE : WAITING_AGENT;
+            }
+            delay(5);
             break;
         case AGENT_AVAILABLE:
             syslog(LOG_INFO, "%s agent available %lu", __FUNCTION__, millis());
-            state = (true == createEntities()) ? AGENT_CONNECTED : WAITING_AGENT;
-            if (state == WAITING_AGENT) 
+            if (createEntities())
             {
+                state = AGENT_CONNECTED;
+                last_ping_ms = millis();
+                reconnect_count++;
+            }
+            else
+            {
+                create_fail_count++;
+                fullStop();
                 destroyEntities();
+                state = WAITING_AGENT;
+                last_ping_ms = millis();
             }
             break;
         case AGENT_CONNECTED:
 #ifndef USE_STAY_CONNECTED // Stay connected. Do not ping.
-            EXECUTE_EVERY_N_MS(400, state = (RMW_RET_OK == rmw_uros_ping_agent(150, 2)) ? AGENT_CONNECTED : AGENT_DISCONNECTED;);
+            if (consecutive_pub_errors >= 5 || (millis() - last_ping_ms >= 1000))
+            {
+                last_ping_ms = millis();
+                if (RMW_RET_OK == rmw_uros_ping_agent(50, 2))
+                {
+                    consecutive_ping_errors = 0;
+                }
+                else
+                {
+                    consecutive_ping_errors++;
+                    if (consecutive_ping_errors >= 2 || consecutive_pub_errors >= 5)
+                    {
+                        state = AGENT_DISCONNECTED;
+                    }
+                }
+            }
 #endif
             if (state == AGENT_CONNECTED) 
             {
-                rclc_executor_spin_some(&executor, RCL_MS_TO_NS(100));
+                rclc_executor_spin_some(&executor, RCL_MS_TO_NS(5));
             }
             break;
         case AGENT_DISCONNECTED:
@@ -302,8 +404,10 @@ void loop() {
             fullStop();
             destroyEntities();
             state = WAITING_AGENT;
+            last_ping_ms = millis();
             break;
         default:
+            state = WAITING_AGENT;
             break;
     }
     runWifis();
@@ -336,19 +440,65 @@ void twistCallback(const void * msgin)
 bool createEntities()
 {
     syslog(LOG_INFO, "%s %lu", __FUNCTION__, millis());
+    entities = EntityInitFlags{};
+    last_failed_step = 0;
+    time_synced = false;
+    consecutive_pub_errors = 0;
+    consecutive_ping_errors = 0;
+
+    // Ensure no stale velocity command can execute on reconnect
+    twist_msg.linear.x = 0.0;
+    twist_msg.linear.y = 0.0;
+    twist_msg.angular.z = 0.0;
+    prev_cmd_time = 0;
+
+    // Zero-initialize all RCL structures before (re)initialization
+    support = {};
+    node = rcl_get_zero_initialized_node();
+    odom_publisher = rcl_get_zero_initialized_publisher();
+    imu_publisher = rcl_get_zero_initialized_publisher();
+#ifndef USE_FAKE_MAG
+    mag_publisher = rcl_get_zero_initialized_publisher();
+#endif
+#if defined(BATTERY_PIN) || defined(USE_INA219)
+    battery_publisher = rcl_get_zero_initialized_publisher();
+#endif
+#ifdef ECHO_PIN
+    range_publisher = rcl_get_zero_initialized_publisher();
+#endif
+#if defined(USE_BMP280)
+    pressure_publisher = rcl_get_zero_initialized_publisher();
+    temperature_publisher = rcl_get_zero_initialized_publisher();
+    humidity_publisher = rcl_get_zero_initialized_publisher();
+#endif
+    twist_subscriber = rcl_get_zero_initialized_subscription();
+    control_timer = rcl_get_zero_initialized_timer();
+    executor = rclc_executor_get_zero_initialized_executor();
+
     allocator = rcl_get_default_allocator();
-    //create init_options
+
+    // 1. create init_options & support
+    last_failed_step = 1;
     RCCHECK(rclc_support_init(&support, 0, NULL, &allocator));
-    // create node
+    entities.support = true;
+
+    // 2. create node
+    last_failed_step = 2;
     RCCHECK(rclc_node_init_default(&node, NODE_NAME, "", &support));
-    // create odometry publisher
+    entities.node = true;
+
+    // 3. create odometry publisher
+    last_failed_step = 3;
     RCCHECK(rclc_publisher_init_default( 
         &odom_publisher, 
         &node,
         ROSIDL_GET_MSG_TYPE_SUPPORT(nav_msgs, msg, Odometry),
         TOPIC_PREFIX "odom/unfiltered"
     ));
-    // create IMU publisher
+    entities.odom_pub = true;
+
+    // 4. create IMU publisher
+    last_failed_step = 4;
     RCCHECK(rclc_publisher_init_default( 
         &imu_publisher, 
         &node,
@@ -360,67 +510,98 @@ bool createEntities()
         TOPIC_PREFIX "imu/data"
 #endif
     ));
+    entities.imu_pub = true;
+
 #ifndef USE_FAKE_MAG
+    last_failed_step = 5;
     RCCHECK(rclc_publisher_init_default(
         &mag_publisher,
         &node,
         ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, MagneticField),
         TOPIC_PREFIX "imu/mag"
     ));
+    entities.mag_pub = true;
 #endif
 #if defined(BATTERY_PIN) || defined(USE_INA219)
-    // create battery pyblisher
+    // create battery publisher
+    last_failed_step = 6;
     RCCHECK(rclc_publisher_init_default(
     &battery_publisher,
     &node,
     ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, BatteryState),
     TOPIC_PREFIX "battery"
     ));
+    entities.battery_pub = true;
 #endif
 #ifdef ECHO_PIN
-    // create range pyblisher
+    // create range publisher
+    last_failed_step = 7;
     RCCHECK(rclc_publisher_init_default(
     &range_publisher,
     &node,
     ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Range),
     TOPIC_PREFIX "sonar"
     ));
+    entities.range_pub = true;
 #endif
 #if defined(USE_BMP280)
     if (env_present)
     {
+        last_failed_step = 8;
         RCCHECK(rclc_publisher_init_default(
             &pressure_publisher, &node,
             ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, FluidPressure),
             TOPIC_PREFIX "pressure"));
+        entities.pressure_pub = true;
         RCCHECK(rclc_publisher_init_default(
             &temperature_publisher, &node,
             ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Temperature),
             TOPIC_PREFIX "temperature"));
+        entities.temperature_pub = true;
         if (envHasHumidity())
+        {
             RCCHECK(rclc_publisher_init_default(
                 &humidity_publisher, &node,
                 ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, RelativeHumidity),
                 TOPIC_PREFIX "humidity"));
+            entities.humidity_pub = true;
+        }
     }
 #endif
-    // create twist command subscriber
+    // 9. create twist command subscriber
+    last_failed_step = 9;
     RCCHECK(rclc_subscription_init_default( 
         &twist_subscriber, 
         &node,
         ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
         TOPIC_PREFIX "cmd_vel"
     ));
-    // create timer for actuating the motors at 50 Hz (1000/20)
-    const unsigned int control_timeout = 20;
+    entities.twist_sub = true;
+
+    // 10. synchronize time with the agent before starting control timer / publishing
+    last_failed_step = 10;
+    if (!syncTime())
+    {
+        return false;
+    }
+
+    // 11. create timer for actuating the motors at 50 Hz (1000/20)
+    last_failed_step = 11;
+    const unsigned int control_timeout = CONTROL_TIMER;
     RCCHECK(rclc_timer_init_default( 
         &control_timer, 
         &support,
         RCL_MS_TO_NS(control_timeout),
         (rcl_timer_callback_t) controlCallback
     ));
-    executor = rclc_executor_get_zero_initialized_executor();
-    RCCHECK(rclc_executor_init(&executor, &support.context, 2, & allocator));
+    entities.control_timer = true;
+
+    // 12. create executor and attach handles
+    last_failed_step = 12;
+    RCCHECK(rclc_executor_init(&executor, &support.context, 2, &allocator));
+    entities.executor = true;
+
+    last_failed_step = 13;
     RCCHECK(rclc_executor_add_subscription(
         &executor, 
         &twist_subscriber, 
@@ -428,10 +609,12 @@ bool createEntities()
         &twistCallback, 
         ON_NEW_DATA
     ));
+
+    last_failed_step = 14;
     RCCHECK(rclc_executor_add_timer(&executor, &control_timer));
 
-    // synchronize time with the agent
-    syncTime();
+    last_failed_step = 0;
+    prev_odom_update = millis();
     digitalWrite(LED_PIN, HIGH);
 
     return true;
@@ -440,36 +623,91 @@ bool createEntities()
 bool destroyEntities()
 {
     syslog(LOG_INFO, "%s %lu", __FUNCTION__, millis());
-    rmw_context_t * rmw_context = rcl_context_get_rmw_context(&support.context);
-    (void) rmw_uros_set_context_entity_destroy_session_timeout(rmw_context, 0);
+    if (entities.support)
+    {
+        rmw_context_t * rmw_context = rcl_context_get_rmw_context(&support.context);
+        if (rmw_context != NULL)
+        {
+            (void) rmw_uros_set_context_entity_destroy_session_timeout(rmw_context, 0);
+        }
+    }
 
-    RCSOFTCHECK(rcl_publisher_fini(&odom_publisher, &node));
-    RCSOFTCHECK(rcl_publisher_fini(&imu_publisher, &node));
-#ifndef USE_FAKE_MAG
-    RCSOFTCHECK(rcl_publisher_fini(&mag_publisher, &node));
-#endif
-#if defined(BATTERY_PIN) || defined(USE_INA219)
-    RCSOFTCHECK(rcl_publisher_fini(&battery_publisher, &node));
-#endif
-#ifdef ECHO_PIN
-    RCSOFTCHECK(rcl_publisher_fini(&range_publisher, &node));
-#endif
+    if (entities.executor)
+    {
+        RCSOFTCHECK(rclc_executor_fini(&executor));
+        entities.executor = false;
+    }
+    if (entities.control_timer)
+    {
+        RCSOFTCHECK(rcl_timer_fini(&control_timer));
+        entities.control_timer = false;
+    }
+    if (entities.twist_sub && entities.node)
+    {
+        RCSOFTCHECK(rcl_subscription_fini(&twist_subscriber, &node));
+        entities.twist_sub = false;
+    }
 #if defined(USE_BMP280)
-    if (env_present)
+    if (entities.humidity_pub && entities.node)
+    {
+        RCSOFTCHECK(rcl_publisher_fini(&humidity_publisher, &node));
+        entities.humidity_pub = false;
+    }
+    if (entities.temperature_pub && entities.node)
+    {
+        RCSOFTCHECK(rcl_publisher_fini(&temperature_publisher, &node));
+        entities.temperature_pub = false;
+    }
+    if (entities.pressure_pub && entities.node)
     {
         RCSOFTCHECK(rcl_publisher_fini(&pressure_publisher, &node));
-        RCSOFTCHECK(rcl_publisher_fini(&temperature_publisher, &node));
-        if (envHasHumidity())
-            RCSOFTCHECK(rcl_publisher_fini(&humidity_publisher, &node));
+        entities.pressure_pub = false;
     }
 #endif
-    RCSOFTCHECK(rcl_subscription_fini(&twist_subscriber, &node));
-    RCSOFTCHECK(rcl_timer_fini(&control_timer));
-    RCSOFTCHECK(rclc_executor_fini(&executor));
-    RCSOFTCHECK(rcl_node_fini(&node))
-    RCSOFTCHECK(rclc_support_fini(&support));
+#ifdef ECHO_PIN
+    if (entities.range_pub && entities.node)
+    {
+        RCSOFTCHECK(rcl_publisher_fini(&range_publisher, &node));
+        entities.range_pub = false;
+    }
+#endif
+#if defined(BATTERY_PIN) || defined(USE_INA219)
+    if (entities.battery_pub && entities.node)
+    {
+        RCSOFTCHECK(rcl_publisher_fini(&battery_publisher, &node));
+        entities.battery_pub = false;
+    }
+#endif
+#ifndef USE_FAKE_MAG
+    if (entities.mag_pub && entities.node)
+    {
+        RCSOFTCHECK(rcl_publisher_fini(&mag_publisher, &node));
+        entities.mag_pub = false;
+    }
+#endif
+    if (entities.imu_pub && entities.node)
+    {
+        RCSOFTCHECK(rcl_publisher_fini(&imu_publisher, &node));
+        entities.imu_pub = false;
+    }
+    if (entities.odom_pub && entities.node)
+    {
+        RCSOFTCHECK(rcl_publisher_fini(&odom_publisher, &node));
+        entities.odom_pub = false;
+    }
+    if (entities.node)
+    {
+        RCSOFTCHECK(rcl_node_fini(&node));
+        entities.node = false;
+    }
+    if (entities.support)
+    {
+        RCSOFTCHECK(rclc_support_fini(&support));
+        entities.support = false;
+    }
 
-    digitalWrite(LED_PIN, HIGH);
+    time_synced = false;
+    digitalWrite(LED_PIN, LOW);
     
     return true;
 }
@@ -566,11 +804,19 @@ void publishData()
     mag_msg.header.stamp.nanosec = time_stamp.tv_nsec;
 #endif
 
-    RCSOFTCHECK(rcl_publish(&imu_publisher, &imu_msg, NULL));
+    rcl_ret_t rc_imu = rcl_publish(&imu_publisher, &imu_msg, NULL);
 #ifndef USE_FAKE_MAG
     RCSOFTCHECK(rcl_publish(&mag_publisher, &mag_msg, NULL));
 #endif
-    RCSOFTCHECK(rcl_publish(&odom_publisher, &odom_msg, NULL));
+    rcl_ret_t rc_odom = rcl_publish(&odom_publisher, &odom_msg, NULL);
+    if (rc_imu == RCL_RET_OK && rc_odom == RCL_RET_OK)
+    {
+        consecutive_pub_errors = 0;
+    }
+    else if (consecutive_pub_errors < 255)
+    {
+        consecutive_pub_errors++;
+    }
 #if defined(BATTERY_PIN) || defined(USE_INA219)
     battery_msg = getBattery();
     battery_msg.header.stamp.sec = time_stamp.tv_sec;
@@ -624,25 +870,36 @@ void publishData()
 
 bool syncTime()
 {
-    const int timeout_ms = 1000;
-    if (rmw_uros_epoch_synchronized()) return true; // synchronized previously
-    // get the current time from the agent
-    RCCHECK(rmw_uros_sync_session(timeout_ms));
-    if (rmw_uros_epoch_synchronized()) {
+    const int timeout_ms = 300;
+    const int max_attempts = 3;
+
+    for (int attempt = 0; attempt < max_attempts; attempt++)
+    {
+        if (RMW_RET_OK == rmw_uros_sync_session(timeout_ms) && rmw_uros_epoch_synchronized())
+        {
 #if (_POSIX_TIMERS > 0)
-        // Get time in milliseconds or nanoseconds
-        int64_t time_ns = rmw_uros_epoch_nanos();
-    timespec tp;
-    tp.tv_sec = time_ns / 1000000000;
-    tp.tv_nsec = time_ns % 1000000000;
-    clock_settime(CLOCK_REALTIME, &tp);
+            int64_t time_ns = rmw_uros_epoch_nanos();
+            if (time_ns > 0)
+            {
+                timespec tp;
+                tp.tv_sec = time_ns / 1000000000;
+                tp.tv_nsec = time_ns % 1000000000;
+                clock_settime(CLOCK_REALTIME, &tp);
+                time_synced = true;
+                return true;
+            }
 #else
-    unsigned long long ros_time_ms = rmw_uros_epoch_millis();
-    // now we can find the difference between ROS time and uC time
-    time_offset = ros_time_ms - millis();
+            unsigned long long ros_time_ms = rmw_uros_epoch_millis();
+            if (ros_time_ms > 0)
+            {
+                time_offset = ros_time_ms - millis();
+                time_synced = true;
+                return true;
+            }
 #endif
-    return true;
+        }
     }
+    time_synced = false;
     return false;
 }
 
