@@ -15,7 +15,15 @@
 #ifndef ESP32S3_CONFIG_H
 #define ESP32S3_CONFIG_H
 
-#define LED_PIN LED_BUILTIN //used for debugging status
+#define LED_PIN LED_BUILTIN //used for debugging status (legacy mono LED fallback)
+
+// Onboard WS2812 RGB status LED (ESP32-S3-DevKitC-1: GPIO 48 on v1.0 / default variant, GPIO 38 on v1.1)
+#define USE_STATUS_RGB_LED
+#define RGB_LED_PIN 48
+#define RGB_LED_BRIGHTNESS_PCT 12    // 10-15% default to avoid glare and reduce power
+#define RGB_LED_SLOW_BLINK_MS 500
+#define RGB_LED_FAST_BLINK_MS 150
+#define RGB_LED_ERROR_HOLD_MS 1500
 
 //uncomment the base you're building
 //#define LINO_BASE DIFFERENTIAL_DRIVE       // 2WD and Tracked robot w/ 2 motors

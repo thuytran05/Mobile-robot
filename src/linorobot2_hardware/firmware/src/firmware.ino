@@ -49,6 +49,7 @@
 #include "lidar.h"
 #include "wifis.h"
 #include "ota.h"
+#include "status_led.h"
 
 #ifdef MICRO_ROS_TRANSPORT_ARDUINO_WIFI
 // remove wifi initialization code from wifi transport
@@ -176,10 +177,15 @@ uint8_t consecutive_ping_errors = 0;
 uint8_t consecutive_spin_errors = 0;
 uint8_t consecutive_connect_fails = 0;
 bool motion_enabled = false;
+bool has_connected_once = false;
+bool microros_error_active = false;
+unsigned long microros_error_ms = 0;
 unsigned long last_sensor_retry_ms = 0;
 unsigned long last_ping_ms = 0;
 unsigned long last_pub_ok_ms = 0;
 unsigned long last_control_cb_ms = 0;
+
+StatusLed status_led;
 
 static const unsigned long CMD_WATCHDOG_MS = 200;
 static const unsigned long PING_INTERVAL_OK_MS = 1000;
@@ -211,6 +217,39 @@ enum states
   AGENT_CONNECTED,
   AGENT_DISCONNECTED
 } state;
+
+RobotLedState resolveRobotLedState(unsigned long now_ms)
+{
+    if (!imu_ready || !mag_ready)
+    {
+        return LED_SENSOR_INIT_ERROR;
+    }
+    if (microros_error_active)
+    {
+        if (now_ms - microros_error_ms < RGB_LED_ERROR_HOLD_MS)
+        {
+            return LED_MICROROS_ERROR;
+        }
+        microros_error_active = false;
+    }
+    if (state == AGENT_AVAILABLE)
+    {
+        return LED_CONNECTING;
+    }
+    if (state == AGENT_DISCONNECTED || (state == WAITING_AGENT && has_connected_once))
+    {
+        return LED_RECONNECTING;
+    }
+    if (state == AGENT_CONNECTED)
+    {
+        if (motion_enabled && hasNonZeroTwist() && (now_ms - prev_cmd_time < CMD_WATCHDOG_MS))
+        {
+            return LED_MOTION_COMMAND_ACTIVE;
+        }
+        return LED_CONNECTED_IDLE;
+    }
+    return LED_WAITING_AGENT;
+}
 
 Encoder motor1_encoder(MOTOR1_ENCODER_A, MOTOR1_ENCODER_B, COUNTS_PER_REV1, MOTOR1_ENCODER_INV);
 Encoder motor2_encoder(MOTOR2_ENCODER_A, MOTOR2_ENCODER_B, COUNTS_PER_REV2, MOTOR2_ENCODER_INV);
@@ -289,7 +328,11 @@ bool initSensorsWithRetry(int max_attempts, unsigned long retry_delay_ms)
 
 void setup() 
 {
+#ifndef USE_STATUS_RGB_LED
     pinMode(LED_PIN, OUTPUT);
+#else
+    status_led.begin(millis()); // White solid (BOOTING) during startup & IMU calibration
+#endif
     fullStop(); // ensure motors are braked immediately on boot before sensor init/calibration
     Serial.begin(BAUDRATE);
 #ifdef ESP32
@@ -362,13 +405,20 @@ void loop() {
         if (now - last_sensor_retry_ms >= 1000)
         {
             last_sensor_retry_ms = now;
+#ifndef USE_STATUS_RGB_LED
             digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+#endif
             if (initSensorsWithRetry(1, 0))
             {
                 syslog(LOG_INFO, "%s sensors recovered %lu", __FUNCTION__, millis());
+#ifndef USE_STATUS_RGB_LED
                 digitalWrite(LED_PIN, LOW);
+#endif
             }
         }
+#ifdef USE_STATUS_RGB_LED
+        status_led.update(resolveRobotLedState(millis()), millis());
+#endif
         runWifis();
         runOta();
 #ifdef WDT_TIMEOUT
@@ -392,9 +442,14 @@ void loop() {
         }
         case AGENT_AVAILABLE:
             syslog(LOG_INFO, "%s agent available %lu", __FUNCTION__, millis());
+#ifdef USE_STATUS_RGB_LED
+            status_led.update(LED_CONNECTING, millis());
+#endif
             if (createEntities())
             {
                 state = AGENT_CONNECTED;
+                has_connected_once = true;
+                microros_error_active = false;
                 unsigned long now_conn = millis();
                 last_ping_ms = now_conn;
                 last_pub_ok_ms = now_conn;
@@ -404,6 +459,8 @@ void loop() {
             else
             {
                 create_fail_count++;
+                microros_error_active = true;
+                microros_error_ms = millis();
                 if (consecutive_connect_fails < 3) consecutive_connect_fails++;
                 fullStop();
                 destroyEntities();
@@ -495,6 +552,9 @@ void loop() {
     }
     runWifis();
     runOta();
+#ifdef USE_STATUS_RGB_LED
+    status_led.update(resolveRobotLedState(millis()), millis());
+#endif
 #ifdef WDT_TIMEOUT
     esp_task_wdt_reset();
 #endif
@@ -517,7 +577,9 @@ void controlCallback(rcl_timer_t * timer, int64_t last_call_time)
 void twistCallback(const void * msgin) 
 {
     RCLC_UNUSED(msgin);
+#ifndef USE_STATUS_RGB_LED
     digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+#endif
 
     prev_cmd_time = millis();
     if (state == AGENT_CONNECTED && imu_ready && mag_ready)
@@ -705,7 +767,9 @@ bool createEntities()
 
     last_failed_step = 0;
     prev_odom_update = millis();
+#ifndef USE_STATUS_RGB_LED
     digitalWrite(LED_PIN, HIGH);
+#endif
 
     return true;
 }
@@ -797,7 +861,9 @@ bool destroyEntities()
     }
 
     time_synced = false;
+#ifndef USE_STATUS_RGB_LED
     digitalWrite(LED_PIN, LOW);
+#endif
     
     return true;
 }
@@ -833,7 +899,9 @@ void moveBase()
     if (!motion_enabled || ((millis() - prev_cmd_time) >= CMD_WATCHDOG_MS) || !hasNonZeroTwist())
     {
         fullStop();
+#ifndef USE_STATUS_RGB_LED
         digitalWrite(LED_PIN, HIGH);
+#endif
     }
     else
     {
@@ -1047,6 +1115,7 @@ void rclErrorLoop()
 
 void flashLED(int n_times)
 {
+#ifndef USE_STATUS_RGB_LED
     for(int i=0; i<n_times; i++)
     {
         digitalWrite(LED_PIN, HIGH);
@@ -1055,4 +1124,7 @@ void flashLED(int n_times)
         delay(150);
     }
     delay(1000);
+#else
+    (void)n_times;
+#endif
 }
