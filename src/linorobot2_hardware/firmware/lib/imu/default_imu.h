@@ -55,7 +55,9 @@ class GY85IMU: public IMUInterface
         {
             // here you can override startSensor() function and use the sensor's driver API
             // to initialize and test the sensor's connection during boot time
+#if !defined(BOARD_INIT)
             Wire.begin();
+#endif
             bool ret;
             accelerometer_.initialize();
             ret = accelerometer_.testConnection();

@@ -45,6 +45,9 @@ class IMUInterface
         void calibrateGyro()
         {
             geometry_msgs__msg__Vector3 gyro;
+            gyro_cal_.x = 0.0;
+            gyro_cal_.y = 0.0;
+            gyro_cal_.z = 0.0;
 
             for(int i=0; i<sample_size_; i++)
             {
